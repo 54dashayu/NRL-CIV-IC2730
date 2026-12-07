@@ -165,7 +165,8 @@ async function initializeBands(restoreMain){
 }
 $('confirmInitialMain').addEventListener('click',()=>void initializeBands($('initialMain').value));
 async function poll(){try{
-  const r=await fetch('/api/status');if(!r.ok)throw Error('状态服务错误');status=await r.json();
+  const txEpoch=window.nrlTxStatusEpoch?.();
+  const r=await fetch('/api/status');if(!r.ok)throw Error('状态服务错误');status=await r.json();status.tx_observation_epoch=txEpoch;
   if(typeof window!=='undefined')window.paintConnection?.(status.connection);
   setText('room',status.room);setText('connection',status.online?'● 设备在线':'离线');
   setText('identity',status.identity);setText('deviceIp',status.device_ip);

@@ -1,13 +1,20 @@
 'use strict';
 (()=>{
 const el=id=>document.getElementById(id);
-let preparing=false,pendingAudio=Promise.resolve(),audioQueue=[];
+let preparing=false,pendingAudio=Promise.resolve(),audioQueue=[],uploadBegan=0,lastUploadRtt=0,txBegan=0;
 window.flushUplinkRecording=()=>pendingAudio;
 const voiceGate=new VoiceGate();
 let voxArmed=false,voxCall=false;
 function disarmVox(){voxArmed=false;voiceGate.reset();el('webVox').checked=false;}
 
 let stream=null,ctx=null,node=null,plan=null,token=null,txRequested=false,starting=false,sending=false,seq=0,generation=0,awaitingRx=false,stopStatus=null;
+let planIdentity=null,planReadAt=0,recoveryTimer=null,lastRecovery=0,confirmationRevision=0;
+const planKey=p=>JSON.stringify(['band','rx_hz','tx_hz','mode','power','duplex','offset'].map(k=>p?.[k]??null));
+function invalidateConfirmation(){confirmationRevision++;plan=null;planIdentity=null;el('txReady').checked=false;}
+window.invalidateTxConfirmation=invalidateConfirmation;
+window.nrlTxStatusEpoch=()=>generation;
+window.nrlTxActive=()=>!!(txRequested||starting||token||awaitingRx);
+window.nrlTxLeaseLost=reason=>{if(txRequested||starting||token)void stop(reason);};
 const feedback=text=>el('txFeedback').textContent=text;
 const txLog=message=>{if(typeof log==='function')log('PTT · '+message);};
 async function request(action,extra={},keepalive=false){
@@ -23,7 +30,7 @@ async function request(action,extra={},keepalive=false){
    if(r.ok){if(action==='audio'&&Date.now()-began>=500)txLog('音频请求延迟 '+(Date.now()-began)+' ms');return d;}
    // Retry only a definite pre-session rejection, never uncertain network failures.
    retry=(action==='prepare'||action==='start')&&d.error==='电台忙，请稍后重试'&&Date.now()<until;
-   if(!retry)throw Error(d.error||'上行请求失败');
+   if(!retry){const e=Error(d.error||'上行请求失败');e.definite=r.status>=400&&r.status<500&&r.status!==408;throw e;}
    feedback('正在等待当前读取结束…');
   }catch(e){
    if(controller.signal.aborted)throw Error((action==='audio'?'音频上传':'控制请求')+'超时（'+timeoutMs+' ms），请检查网络延迟');
@@ -32,19 +39,33 @@ async function request(action,extra={},keepalive=false){
   if(retry)await new Promise(resolve=>setTimeout(resolve,120));
  }
 }
-window.pauseRadioPolling=()=>!!(stream||plan||starting||token);
+window.pauseRadioPolling=()=>!!(stream||starting||token);
 
 function update(){
- if(awaitingRx&&status!==stopStatus&&status.tx?.rx_confirmed===true&&!['sending','waiting_audio','stopping'].includes(status.tx?.phase)){awaitingRx=false;feedback('通话结束 · 可再次按 PTT');}
- if(!token&&!starting&&status!==stopStatus&&status.tx?.phase==='rx_unconfirmed'){awaitingRx=false;plan=null;el('txReady').checked=false;}
+ const freshTx=status.tx_observation_epoch==null||status.tx_observation_epoch===generation;
+ if(awaitingRx&&freshTx&&status!==stopStatus&&status.tx?.rx_confirmed===true&&!['sending','waiting_audio','stopping'].includes(status.tx?.phase)){awaitingRx=false;feedback('通话结束 · 可再次按 PTT');txLog('RX 已确认；发送 '+(status.tx?.packets??'—')+' 包；原因 '+(status.tx?.reason||'—'));}
+ if(!token&&!starting&&freshTx&&status!==stopStatus&&status.tx?.phase==='rx_unconfirmed')awaitingRx=true;
+ // Readiness can be unknown without revoking the user's confirmation.
+ if(plan&&(simulation||(planIdentity&&status.identity&&status.identity!==planIdentity)))invalidateConfirmation();
+ const v=status.bands?.[selected];
+ if(plan&&v?.read_at>planReadAt){
+  const changed=[['frequency','rx_hz'],['mode','mode'],['power','power'],['duplex','duplex'],['offset','offset']].some(([field,key])=>
+   !(field==='offset'&&plan.duplex==='OFF')&&v[field]!=null&&plan[key]!=null&&v[field]!==plan[key]);
+  if(changed){invalidateConfirmation();feedback('发射参数已变化，请重新读取并确认。');}
+ }
+ if(!awaitingRx&&recoveryTimer){clearTimeout(recoveryTimer);recoveryTimer=null;}
+ if(awaitingRx&&status.tx?.phase==='rx_unconfirmed'&&stream&&plan&&!starting&&!token&&!preparing&&!busy&&!recoveryTimer){
+  recoveryTimer=setTimeout(()=>{recoveryTimer=null;lastRecovery=Date.now();if(awaitingRx&&!starting&&!token)void prepare();},Math.max(1000,3000-(Date.now()-lastRecovery)));
+  recoveryTimer.unref?.();
+ }
  const occupied=token||starting||['sending','waiting_audio','stopping'].includes(status.tx?.phase);
  window.setReceiveTxMuted?.(!!occupied||awaitingRx);
  if(voxArmed&&(!stream||!plan||plan.band!==selected||!el('txReady').checked||!status.online||simulation))disarmVox();
  el('webVox').disabled=!voxArmed&&(!stream||!plan||!el('txReady').checked||!!occupied||awaitingRx);
  el('webVoxStatus').textContent=voxArmed?(awaitingRx?'VOX · 等待 RX 确认':occupied?'VOX · 发射中':'VOX · 等待说话'):'VOX · 关闭';
  el('webVoxStatus').dataset.transmitting=String(!!(voxArmed&&occupied&&!awaitingRx));
- if(plan&&plan.band!==selected){plan=null;el('txReady').checked=false;el('txPlan').textContent='操作段已变化，请重新读取发射参数。';}
- el('webPtt').disabled=!(txRequested||starting||token)&&(awaitingRx||!stream||!plan||!el('txReady').checked||!status.tx_enabled||simulation||(!token&&(busy||occupied)));
+ if(plan&&plan.band!==selected){invalidateConfirmation();el('txPlan').textContent='操作段已变化，请重新读取发射参数。';}
+ el('webPtt').disabled=!(txRequested||starting||token)&&(awaitingRx||preparing||!status.online||!stream||!plan||!el('txReady').checked||!status.tx_enabled||simulation||(!token&&(busy||occupied)));
  el('txReady').disabled=!!occupied||preparing||!stream;
  el('micEnable').disabled=!!occupied;
  el('micEnable').dataset.active=String(!!stream);
@@ -60,13 +81,13 @@ function update(){
 
  el('webPtt').textContent=token?(el('pttHold').checked?'停止发射':'松开停止'):starting?'准备发射…':el('pttHold').checked?'开始发射':'按住发射';
  el('pttCaption').textContent=el('pttHold').checked?'点击开始 / 再点停止':'按住发射 / 松开停止';
- if(awaitingRx&&status!==stopStatus&&!occupied&&status.tx?.rx_confirmed===true){feedback('发送已结束，电台已读回 RX。');txLog('RX 已确认；发送 '+(status.tx?.packets??'—')+' 包；原因 '+(status.tx?.reason||'—'));awaitingRx=false;}
- if(!occupied&&status.tx?.phase==='rx_unconfirmed')feedback('RX 未确认；勾选确认框可重新读取状态。若机头仍显示 TX，请先停止电台发射。');
+ if(awaitingRx&&freshTx&&status!==stopStatus&&!occupied&&status.tx?.rx_confirmed===true){feedback('发送已结束，电台已读回 RX。');txLog('RX 已确认；发送 '+(status.tx?.packets??'—')+' 包；原因 '+(status.tx?.reason||'—'));awaitingRx=false;}
+ if(!occupied&&status.tx?.phase==='rx_unconfirmed')feedback('RX 未确认，正在重读；参数确认已保留。若机头仍显示 TX，请先停止电台发射。');
 }
 window.updateMicTx=update;
-el('txReady').addEventListener('change',async()=>{if(el('txReady').checked&&!plan){el('txReady').checked=false;await prepare();if(plan)el('txReady').checked=true;}update();});
+el('txReady').addEventListener('change',async()=>{if(el('txReady').checked&&(!plan||awaitingRx)){el('txReady').checked=false;await prepare();if(plan)el('txReady').checked=true;}update();});
 el('micEnable').addEventListener('click',async()=>{
- if(stream){plan=null;el('txReady').checked=false;stream.getTracks().forEach(t=>t.stop());stream=null;await ctx?.close();ctx=null;node=null;el('micEnable').textContent='开启麦克风';el('micLevel').value=0;update();return;}
+ if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;await ctx?.close();ctx=null;node=null;el('micEnable').textContent='开启麦克风';el('micLevel').value=0;update();return;}
  try{
   stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:false}});
   ctx=new AudioContext();await ctx.audioWorklet.addModule('/mic-worklet.js');
@@ -95,7 +116,7 @@ el('micEnable').addEventListener('click',async()=>{
 });
 async function prepare(){
  if(preparing)return;
- preparing=true;plan=null;el('txReady').checked=false;
+ preparing=true;const prior=planKey(plan),confirmed=el('txReady').checked,revision=confirmationRevision;
  el('txPlan').textContent='正在等待读取发射参数…';update();
  const until=Date.now()+15000;
  let ownsBusy=false;
@@ -108,11 +129,12 @@ async function prepare(){
   busy=true;ownsBusy=true;paint();
   const band=selected;
   const d=await request('prepare',{band});
-  if(!stream||selected!==band)return;
-  plan=d.expected;
-  if(d.rx_confirmed===true){awaitingRx=false;stopStatus=null;status={...status,tx:{...status.tx,phase:'idle',rx_confirmed:true}};}
+  if(!stream||selected!==band||revision!==confirmationRevision)return;
+  plan=d.expected;planIdentity=status.identity||null;planReadAt=status.bands?.[band]?.read_at||0;
+  el('txReady').checked=confirmed&&prior===planKey(plan);
+  if(d.rx_confirmed===true){awaitingRx=false;stopStatus=null;status={...status,tx_observation_epoch:generation,tx:{...status.tx,phase:'idle',rx_confirmed:true}};}
   el('txPlan').textContent=`${plan.band} 段 · TX ${(plan.tx_hz/1e6).toFixed(3)} MHz · ${plan.mode} · ${plan.power}`;
-  feedback('参数已读取，请勾选确认后发射。');
+  feedback(el('txReady').checked?'参数未变化 · 已保留确认':'参数已读取，请勾选确认后发射。');
  }catch(e){el('txPlan').textContent='参数未就绪：'+e.message;feedback(e.message);}
  finally{if(ownsBusy)busy=false;preparing=false;paint();update();}
 }
@@ -123,8 +145,9 @@ function pumpAudio(){
  // The 1600 ms queue remains bounded; stop discards it immediately.
  const chunks=audioQueue.splice(0,20),current=token,gen=generation;
  let binary='';for(const chunk of chunks)for(const b of chunk.bytes)binary+=String.fromCharCode(b);
- sending=true;
+ sending=true;uploadBegan=performance.now();
  pendingAudio=request('audio',{token:current,seq:seq++,pcm:btoa(binary)}).then(()=>{
+  if(generation===gen)lastUploadRtt=Math.round(performance.now()-uploadBegan);
   for(const chunk of chunks)window.recordUplinkAudio?.(chunk.bytes,chunk.recordAt,chunk.recordEpoch);
  }).catch(e=>{if(token===current&&generation===gen){feedback('音频已停止：'+e.message);void stop('音频请求失败：'+e.message);}}).finally(()=>{
   if(generation===gen){sending=false;pumpAudio();}
@@ -138,19 +161,26 @@ async function start(){
   // Receive playback is temporarily muted by update(), preserving user intent.
   await ctx.resume();
   const d=await request('start',{band:selected,expected:plan,ready:el('txReady').checked});
-  if(!txRequested||gen!==generation){await request('stop',{token:d.token});return;}
-  txLog('上行会话已建立；点击停止结束');token=d.token;seq=0;sending=false;audioQueue=[];feedback('正在发送麦克风音频，再次点击停止。');
- }catch(e){txRequested=false;plan=null;el('txReady').checked=false;feedback('未开始或已停止：'+e.message);}
+  if(!txRequested||gen!==generation){stopStatus=status;awaitingRx=true;await request('stop',{token:d.token});return;}
+  txLog('上行会话已建立；点击停止结束');token=d.token;seq=0;sending=false;audioQueue=[];txBegan=performance.now();lastUploadRtt=0;feedback('正在发送麦克风音频，再次点击停止。');
+ }catch(e){
+  if(gen===generation){
+   txRequested=false;
+   if(e.message.includes('已变化'))invalidateConfirmation();
+   // A lost start response is ambiguous: never retry it or assume RX.
+   if(!e.definite){stopStatus=status;awaitingRx=true;}
+   txLog('开始失败：'+e.message+'；参数确认'+(el('txReady').checked?'保留':'待确认'));
+   feedback('未开始或已停止：'+e.message);
+  }
+ }
  finally{starting=false;if(!token)busy=false;paint();update();}
 }
 async function stop(reason='点击停止'){
- if(txRequested||starting||token)txLog('停止：'+reason+'；停止音频上行');
+ if(txRequested||starting||token)txLog('停止：'+reason+'；停止音频上行'+(token?'；持续 '+Math.round(performance.now()-txBegan)+' ms，待上传 '+audioQueue.length*40+' ms，最近 RTT '+lastUploadRtt+' ms'+(sending?'，当前请求 '+Math.round(performance.now()-uploadBegan)+' ms':''):''));
  txRequested=false;generation++;const old=token;token=null;audioQueue=[];
- let keepConfirmation=(['点击停止','松开 PTT','VOX 停说','页面失焦','页面隐藏','切换 PTT 模式'].includes(reason)||reason.startsWith('音频请求失败：')||reason==='音频上传积压')&&!!old;
  if(reason!=='VOX 停说')disarmVox();
  voxCall=false;voiceGate.reset();
- if(old){stopStatus=status;awaitingRx=true;feedback('已停止送音频，等待电台 RX 确认…');try{await request('stop',{token:old},true);}catch(e){feedback('停止请求未确认，断流保护将停止发送；请观察电台 TX。');}}
- if(!keepConfirmation){el('txReady').checked=false;plan=null;}
+ if(old){stopStatus=status;awaitingRx=true;feedback('已停止送音频，等待电台 RX 确认…');update();try{await request('stop',{token:old},true);}catch(e){feedback('停止请求未确认，断流保护将停止发送；请观察电台 TX。');}}
  if(!starting)busy=false;paint();update();
 }
 // Momentary is the default; capture keeps release reliable outside the button.
