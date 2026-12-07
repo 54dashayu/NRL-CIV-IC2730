@@ -34,3 +34,11 @@
 未用用户设备执行真实 PTT，不能将模拟测试称为手机/Windows 射频验收。持续拥塞仍应安全停发；本轮未放宽音频队列和超时，也没有自动重放不明确的音频或自动恢复发射。浏览器串行上传不能保证持续 RTT 超过单批音频时长时无限维持；Android 的有序上传窗口保留。
 
 移动端最终版本、产物与测试见对应平台报告，统合台账另行记录实际交付状态。原生录音/保存/转发是独立待办，本次不将其标记完成。
+
+## 移动交付复核
+
+- Android 0.1.0-mobile.17 / versionCode 17：统合用 aapt 核验最终 APK；29 项单元测试 XML 为 0 failures / 0 errors，最终模拟器日志 16 项通过（108.979 s）。包含租约到期禁止启动、单次失败容忍、迟到会话/RX、Simple 未启用频差、有序上传 1000 ms RTT 等。中间测试旧快照竞态失败保留在平台报告，最终等待新停止序号后原断言通过。
+- APK：mobile/android/output/NRL-Android-0.1.0-mobile.17-debug.apk；SHA256 `1211e2db5fcb8d265de8a7913273f0a731645cc268b393d74e4c5b49a596412e`。未检测到 Mi15，未安装实体设备。
+- iOS 0.1.0 (7)：统合核验 IPA Info.plist 及 SHA256 `b7cfe187e279eef282c753959511351ccadb73a77f7b77d0e79261406ae01f1d`。97 项模拟检查、独立进程配置恢复验证通过；开发签名包 mobile/ios/artifacts/mobile-06/ipa/App.ipa。未安装实体设备或提交商店。
+- 本机详细报告：docs/MOBILE-ANDROID-PTT-AUDIT-2026-12-07.md、docs/MOBILE-IOS-06-VALIDATION.md。
+- Playwright 公网未配对检查：配对输入可见，PTT 禁用，代次接口存在，页脚20261207.1；没有连接电台。浏览器仍有原有 data: favicon 被 CSP 阻止的日志，本次未修改该非 PTT 项。
